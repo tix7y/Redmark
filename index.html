@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;1,600;1,700&family=UnifrakturMaguntia&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/ScrollTrigger.min.js"></script>\n  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     /* ==========================================================================
        1. DESIGN TOKENS — NEUMORPHISM + APPLE LIQUID GLASS + SATURATED ACCENTS
@@ -3138,19 +3138,22 @@
               <button class="btn-neu" id="bridge-inbox-btn" type="button">Забрать /note</button>
               <button class="btn-neu" id="bridge-copy-sql-btn" type="button">Копировать SQL-схему</button>
             </div>
-            <div class="bridge-code" id="bridge-sql-preview">create table if not exists bm_backups (
-  user_key text primary key,
+            <div class="bridge-code" id="bridge-sql-preview">-- Redmark sync tables. Each browser session gets its own Supabase Auth user.
+create table public.bm_backups (
+  user_id uuid primary key references auth.users(id) on delete cascade,
   payload jsonb not null,
-  updated_at timestamptz default now()
+  updated_at timestamptz not null default now()
 );
 
-create table if not exists bm_inbox (
+create table public.bm_inbox (
   id bigint generated always as identity primary key,
-  user_key text not null,
-  kind text default 'note',
+  user_id uuid not null references auth.users(id) on delete cascade,
+  kind text not null default 'note',
   text text not null,
-  created_at timestamptz default now()
-);</div>
+  created_at timestamptz not null default now()
+);
+
+-- RLS: users can access only their own rows. Telegram/server inserts must use a server-side secret key.</div>
             <div style="font-size:0.72rem;color:var(--wo-55);margin-top:8px;">Безопасность: ключ Supabase и токены ботов никогда не сохраняются в localStorage и не отправляются в бэкап.</div>
           </div>
         </section>
@@ -5810,86 +5813,95 @@ create table if not exists bm_inbox (
       }
     });
 
-    // ===================== SUPABASE / VERCEL BRIDGE (MEMORY-ONLY KEY) =====================
+    // ===================== SUPABASE / VERCEL BRIDGE =====================
+    const REDMARK_SUPABASE_URL = 'https://upedyjuuesdiggiormus.supabase.co';
+    const REDMARK_SUPABASE_KEY = 'sb_publishable_ieB4yTKkRoe04WwUYN99SA_zKLyzOJh';
     const bridgeBadge = document.getElementById('bridge-status-badge');
-    const getBridgeCfg = () => ({
-      url: (document.getElementById('bridge-url-input')?.value || '').trim().replace(/\/+$/, ''),
-      key: (document.getElementById('bridge-key-input')?.value || '').trim(),
-    });
     const setBridgeStatus = (txt) => { if (bridgeBadge) bridgeBadge.textContent = txt; };
-    const sanitizeForSync = (s) => {
-      const copy = JSON.parse(JSON.stringify(s || {}));
+    const bridgeClient = window.supabase?.createClient
+      ? window.supabase.createClient(REDMARK_SUPABASE_URL, REDMARK_SUPABASE_KEY, {
+          auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false }
+        })
+      : null;
+    const getBridgeUser = async () => {
+      if (!bridgeClient) throw new Error('Supabase SDK не загрузился');
+      const { data: sessionData, error: sessionError } = await bridgeClient.auth.getSession();
+      if (sessionError) throw sessionError;
+      if (sessionData.session?.user) return sessionData.session.user;
+      const { data, error } = await bridgeClient.auth.signInAnonymously();
+      if (error) throw error;
+      if (!data.user) throw new Error('Не удалось создать гостевую сессию');
+      return data.user;
+    };
+    const getBridgePayload = () => {
+      const copy = JSON.parse(JSON.stringify(typeof state !== 'undefined' ? state : {}));
       if (Array.isArray(copy.tgBots)) copy.tgBots = copy.tgBots.map(({ token, ...rest }) => rest);
       delete copy.geminiKey;
       return copy;
     };
-    const bridgeUserKey = () => {
-      const tgId = window.Telegram?.WebApp?.initDataUnsafe?.user?.id;
-      return tgId ? 'tg_' + tgId : 'guest_default';
-    };
+    if (bridgeClient) {
+      document.getElementById('bridge-url-input')?.setAttribute('value', REDMARK_SUPABASE_URL);
+      const urlInput = document.getElementById('bridge-url-input');
+      const keyInput = document.getElementById('bridge-key-input');
+      if (urlInput) { urlInput.value = REDMARK_SUPABASE_URL; urlInput.readOnly = true; }
+      if (keyInput) { keyInput.value = REDMARK_SUPABASE_KEY; keyInput.readOnly = true; keyInput.placeholder = 'Публичный ключ проекта'; }
+      getBridgeUser().then(() => setBridgeStatus('Подключено')).catch((err) => {
+        setBridgeStatus('Нужна настройка Auth');
+        console.warn('Redmark Supabase auth:', err);
+      });
+    } else {
+      setBridgeStatus('SDK недоступен');
+    }
     document.getElementById('bridge-test-btn')?.addEventListener('click', async () => {
-      const { url, key } = getBridgeCfg();
-      if (!url || !key) return showToast?.('Укажите URL проекта и Anon Key');
       setBridgeStatus('Проверка…');
       try {
-        const res = await fetch(`${url}/rest/v1/bm_backups?select=updated_at&limit=1`, {
-          headers: { apikey: key, Authorization: `Bearer ${key}` },
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        await getBridgeUser();
+        const { error } = await bridgeClient.from('bm_backups').select('updated_at').limit(1);
+        if (error) throw error;
         setBridgeStatus('Подключено');
         showToast?.('Связь с Supabase установлена');
       } catch (err) {
-        setBridgeStatus('Ошибка связи');
-        showToast?.('Не удалось подключиться к Supabase');
+        setBridgeStatus('Ошибка подключения');
+        showToast?.(err?.message?.includes('Anonymous') ? 'Включите Anonymous Sign-Ins в Supabase Auth' : 'Не удалось подключиться к Supabase');
       }
     });
     document.getElementById('bridge-push-btn')?.addEventListener('click', async () => {
-      const { url, key } = getBridgeCfg();
-      if (!url || !key) return showToast?.('Сначала укажите URL и Anon Key');
       try {
-        const payload = sanitizeForSync(typeof state !== 'undefined' ? state : {});
-        const res = await fetch(`${url}/rest/v1/bm_backups`, {
-          method: 'POST',
-          headers: {
-            apikey: key,
-            Authorization: `Bearer ${key}`,
-            'Content-Type': 'application/json',
-            Prefer: 'resolution=merge-duplicates',
-          },
-          body: JSON.stringify({ user_key: bridgeUserKey(), payload, updated_at: new Date().toISOString() }),
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const user = await getBridgeUser();
+        const { error } = await bridgeClient.from('bm_backups').upsert({
+          user_id: user.id,
+          payload: getBridgePayload(),
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+        if (error) throw error;
         setBridgeStatus('Синхронизировано');
         showToast?.('Данные отправлены в Supabase');
-      } catch {
+      } catch (err) {
         setBridgeStatus('Ошибка Push');
-        showToast?.('Ошибка отправки данных');
+        showToast?.(err?.message?.includes('Anonymous') ? 'Включите Anonymous Sign-Ins в Supabase Auth' : 'Ошибка отправки данных');
+        console.warn('Redmark backup push:', err);
       }
     });
     document.getElementById('bridge-pull-btn')?.addEventListener('click', async () => {
-      const { url, key } = getBridgeCfg();
-      if (!url || !key) return showToast?.('Сначала укажите URL и Anon Key');
       try {
-        const res = await fetch(`${url}/rest/v1/bm_backups?user_key=eq.${encodeURIComponent(bridgeUserKey())}&select=payload`, {
-          headers: { apikey: key, Authorization: `Bearer ${key}` },
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const rows = await res.json();
-        if (!rows.length || !rows[0].payload) return showToast?.('В базе пока нет резервной копии');
-        if (typeof state !== 'undefined') {
-          Object.assign(state, sanitizeForSync(rows[0].payload));
-          if (typeof safeSave === 'function' && typeof STORAGE_KEY !== 'undefined') safeSave(STORAGE_KEY, state);
-          if (typeof renderTasks === 'function') renderTasks();
-          if (typeof renderHabits === 'function') renderHabits();
-          if (typeof renderApps === 'function') renderApps();
-          if (typeof renderProjects === 'function') renderProjects();
-          if (typeof renderNotes === 'function') renderNotes();
-        }
+        const user = await getBridgeUser();
+        const { data, error } = await bridgeClient.from('bm_backups')
+          .select('payload').eq('user_id', user.id).maybeSingle();
+        if (error) throw error;
+        if (!data?.payload) return showToast?.('В базе пока нет резервной копии');
+        Object.assign(state, data.payload);
+        if (typeof safeSave === 'function' && typeof STORAGE_KEY !== 'undefined') safeSave(STORAGE_KEY, state);
+        if (typeof renderTasks === 'function') renderTasks();
+        if (typeof renderHabits === 'function') renderHabits();
+        if (typeof renderApps === 'function') renderApps();
+        if (typeof renderProjects === 'function') renderProjects();
+        if (typeof renderNotes === 'function') renderNotes();
         setBridgeStatus('Загружено');
         showToast?.('Данные загружены из Supabase');
-      } catch {
+      } catch (err) {
         setBridgeStatus('Ошибка Pull');
         showToast?.('Ошибка загрузки данных');
+        console.warn('Redmark backup pull:', err);
       }
     });
     document.getElementById('bridge-copy-sql-btn')?.addEventListener('click', async () => {
@@ -5897,7 +5909,6 @@ create table if not exists bm_inbox (
       try { await navigator.clipboard.writeText(sql); showToast?.('SQL-схема скопирована'); }
       catch { showToast?.('Скопируйте SQL вручную из блока ниже'); }
     });
-
 
 
     // ===================== #8 CUSTOM TIME-OF-DAY INTRO GREETINGS =====================
@@ -6060,15 +6071,15 @@ create table if not exists bm_inbox (
 
     // ===================== #3 BRIDGE /note INBOX PULL =====================
     document.getElementById('bridge-inbox-btn')?.addEventListener('click', async () => {
-      const { url, key } = getBridgeCfg();
-      if (!url || !key) return showToast?.('Сначала укажите URL и Anon Key Supabase');
       try {
-        const res = await fetch(`${url}/rest/v1/bm_inbox?user_key=eq.${encodeURIComponent(bridgeUserKey())}&select=id,kind,text,created_at&order=created_at.desc&limit=30`, {
-          headers: { apikey: key, Authorization: `Bearer ${key}` },
-        });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        const rows = await res.json();
-        if (!rows.length) return showToast?.('Входящих /note пока нет');
+        const user = await getBridgeUser();
+        const { data: rows, error } = await bridgeClient.from('bm_inbox')
+          .select('id,kind,text,created_at')
+          .eq('user_id', user.id)
+          .order('created_at', { ascending: false })
+          .limit(30);
+        if (error) throw error;
+        if (!rows?.length) return showToast?.('Входящих /note пока нет');
         if (!Array.isArray(state.notes)) state.notes = [];
         if (!Array.isArray(state.tasks)) state.tasks = [];
         let added = 0;
@@ -6078,22 +6089,21 @@ create table if not exists bm_inbox (
           if (!txt) return;
           if (txt.startsWith('/task')) {
             if (!state.tasks.some((t) => t.id === id)) {
-              state.tasks.unshift({ id, title: txt.replace(/^\/task\s*/i, '') || 'Задача из бота', done: false, priority: 'normal' });
+              state.tasks.unshift({ id, title: txt.replace(/^\\/task\\s*/i, '') || 'Задача из бота', done: false, priority: 'normal' });
               added++;
             }
-          } else {
-            if (!state.notes.some((n) => n.id === id)) {
-              state.notes.unshift({ id, title: 'Из Telegram', body: txt.replace(/^\/note\s*/i, ''), pinned: false });
-              added++;
-            }
+          } else if (!state.notes.some((n) => n.id === id)) {
+            state.notes.unshift({ id, title: 'Из Telegram', body: txt.replace(/^\\/note\\s*/i, ''), pinned: false });
+            added++;
           }
         });
         safeSave(STORAGE_KEY, state);
         if (typeof renderNotes === 'function') renderNotes();
         if (typeof renderTasks === 'function') renderTasks();
         showToast?.(added ? `Забрано записей из /note: ${added}` : 'Новых записей нет');
-      } catch {
-        showToast?.('Ошибка чтения bm_inbox');
+      } catch (err) {
+        showToast?.('Ошибка чтения входящих записей');
+        console.warn('Redmark inbox pull:', err);
       }
     });
 
