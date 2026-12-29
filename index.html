@@ -6089,11 +6089,11 @@ create table public.bm_inbox (
           if (!txt) return;
           if (txt.startsWith('/task')) {
             if (!state.tasks.some((t) => t.id === id)) {
-              state.tasks.unshift({ id, title: txt.replace(/^\\/task\\s*/i, '') || 'Задача из бота', done: false, priority: 'normal' });
+              state.tasks.unshift({ id, title: txt.replace(/^\/task\s*/i, '') || 'Задача из бота', done: false, priority: 'normal' });
               added++;
             }
           } else if (!state.notes.some((n) => n.id === id)) {
-            state.notes.unshift({ id, title: 'Из Telegram', body: txt.replace(/^\\/note\\s*/i, ''), pinned: false });
+            state.notes.unshift({ id, title: 'Из Telegram', body: txt.replace(/^\/note\s*/i, ''), pinned: false });
             added++;
           }
         });
